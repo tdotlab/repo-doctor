@@ -1,0 +1,7 @@
+[project]
+name = "healthy-sample"
+version = "0.1.0"
+license = {text = "MIT"}
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

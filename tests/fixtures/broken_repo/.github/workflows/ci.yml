@@ -1,0 +1,4 @@
+name: Broken CI
+on: [push]
+jobs:
+  build: [unclosed

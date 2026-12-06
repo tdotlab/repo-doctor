@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "repo-doctor"
+version = "0.1.0"
+description = "Modular repository health auditing engine, CLI, MCP server, and Agent Skills bundle."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.11"
+dependencies = [
+    "click>=8.1",
+    "rich>=13.0",
+    "pydantic>=1.10",
+    "PyYAML>=6.0",
+    "httpx>=0.23",
+    "starlette>=0.26",
+    "uvicorn>=0.17",
+]
+
+[project.scripts]
+repo-doctor = "repo_doctor.cli:main"
+repo-doctor-mcp = "repo_doctor.mcp_server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

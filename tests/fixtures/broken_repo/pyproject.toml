@@ -1,0 +1,4 @@
+[project]
+name = "broken-sample"
+version = "0.1.0"
+license = {text = "Apache-2.0"}

@@ -1,0 +1,3 @@
+AWS_ACCESS_KEY_ID = "AKIAIOSFODNN7EXAMPLE"
+GITHUB_TOKEN = "ghp_1234567890abcdef1234567890abcdef1234"
+SUPPRESSED_KEY = "sk_live_DummyTestKey1234"  # repo-doctor: ignore
