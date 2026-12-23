@@ -8,6 +8,7 @@ from collections import Counter
 from pathlib import Path
 
 from repo_doctor.checks.base import AuditContext, BaseCheck
+from repo_doctor.git_utils import _load_gitignore_patterns, _matches_gitignore, display_path
 from repo_doctor.models import CheckResult, CheckStatus, Finding, FixItem, Severity
 
 _LOCKFILES = {
@@ -30,33 +31,64 @@ _BINARY_EXTS = {
     ".mp3", ".mp4", ".wav", ".avi", ".mov", ".sqlite", ".db",
 }
 
-_ENV_SAFE_NAMES = {".env.example", ".env.sample", ".env.template", ".env.dist"}
+_ENV_SAFE_SUFFIXES = (".example", ".sample", ".template", ".dist")
 
 _SUPPRESSION_RE = re.compile(r"(#|//)\s*repo-doctor:\s*ignore\b", re.IGNORECASE)
 
 _PROVIDER_PATTERNS: list[tuple[str, str, re.Pattern[str]]] = [
-    ("aws-access-key", "AWS Access Key ID", re.compile(r"\b(AKIA[0-9A-Z]{16})\b")),
+    ("aws-access-key", "AWS Access Key ID", re.compile(r"\b((?:AKIA|ASIA)[0-9A-Z]{16})\b")),
     (
         "github-token",
         "GitHub Personal Access Token",
-        re.compile(r"\b((?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{20,})\b"),
+        re.compile(r"\b((?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{20,})\b"),
     ),
     ("slack-token", "Slack Token", re.compile(r"\b(xox[baprs]-[0-9A-Za-z-]{10,})\b")),
-    ("stripe-live-key", "Stripe Live Secret Key", re.compile(r"\b(sk_live_[0-9A-Za-z]{16,})\b")),
+    ("stripe-live-key", "Stripe Live Secret Key", re.compile(r"\b((?:sk|rk)_live_[0-9A-Za-z]{16,})\b")),
     (
         "private-key",
         "Private Key Header",
-        re.compile(r"(-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----)"),
+        re.compile(r"(-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----)"),
     ),
+    ("gitlab-token", "GitLab Token", re.compile(r"\b(glpat-[A-Za-z0-9_-]{20,})")),
+    ("google-api-key", "Google API Key", re.compile(r"\b(AIza[0-9A-Za-z_-]{35})(?![0-9A-Za-z_-])")),
+    ("google-oauth", "Google OAuth Secret", re.compile(r"\b(GOCSPX-[0-9A-Za-z_-]{28}|1//0[0-9A-Za-z_-]{40,})(?![0-9A-Za-z_-])")),
+    ("telegram-token", "Telegram Bot Token", re.compile(r"(?<![0-9A-Za-z])([0-9]{8,10}:AA[0-9A-Za-z_-]{33})(?![0-9A-Za-z_-])")),
+    ("anthropic-key", "Anthropic API Key", re.compile(r"\b(sk-ant-[0-9A-Za-z_-]{24,})")),
+    ("openrouter-key", "OpenRouter API Key", re.compile(r"\b(sk-or-v1-[0-9a-f]{64})\b")),
+    ("openai-key", "OpenAI API Key", re.compile(r"\b(sk-(?:proj|svcacct|admin)-[0-9A-Za-z_-]{40,}|sk-[0-9A-Za-z]{20}T3BlbkFJ[0-9A-Za-z]{20})")),
+    ("huggingface-token", "Hugging Face Token", re.compile(r"\b(hf_[0-9A-Za-z]{34})\b")),
+    ("npm-token", "npm Token", re.compile(r"\b(npm_[0-9A-Za-z]{36})\b")),
+    ("pypi-token", "PyPI Token", re.compile(r"\b(pypi-AgEI[0-9A-Za-z_-]{50,})")),
+    ("sendgrid-key", "SendGrid API Key", re.compile(r"\b(SG\.[0-9A-Za-z_-]{22}\.[0-9A-Za-z_-]{43})(?![0-9A-Za-z_-])")),
+    ("digitalocean-token", "DigitalOcean Token", re.compile(r"\b(do[opr]_v1_[0-9a-f]{64})\b")),
+    ("slack-webhook", "Slack Webhook", re.compile(r"(https://hooks\.slack\.com/services/T[0-9A-Z]+/B[0-9A-Z]+/[0-9A-Za-z]{20,})")),
 ]
 
+# A database URL with its password written in, as hosted Postgres and Redis providers hand them out.
+_DATABASE_URL_RE = re.compile(
+    r"\b(postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?)(?:\+\w+)?://[^\s:/@'\"]*:([^\s@/'\"]{8,})@([^\s:/?'\"]+)", re.IGNORECASE
+)
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "db", "database", "postgres", "mysql", "redis", "mongo", "host"}
+
+_SECRET_NAME = r"[A-Z0-9_]*(?:API[_-]?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE[_-]?KEY)[A-Z0-9_]*"
 _ASSIGNMENT_RE = re.compile(
     r"""(?ix)
-    \b([A-Z0-9_]*(?:API_KEY|SECRET_KEY|SECRET|ACCESS_TOKEN|AUTH_TOKEN|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY)[A-Z0-9_]*)\b
-    \s*[:=]\s*
+    \b(""" + _SECRET_NAME + r""")\b
+    ['"]?\s*(?::=|=>|[:=])\s*              # NAME = "x", "name": "x", name := "x"
     ['"]([A-Za-z0-9_/+=-]{16,})['"]
     """
 )
+
+# NAME=value without quotes means something only in files made of settings.
+_BARE_ASSIGNMENT_RE = re.compile(
+    r"""(?ix)
+    ^\s*(?:-\s+)?(?:(?:export|env|arg|set)\s+)?
+    (""" + _SECRET_NAME + r""")
+    \s*[:=]\s*
+    ([A-Za-z0-9_+=-]{16,})\s*(?:\#.*)?$
+    """
+)
+_SETTINGS_EXTS = {".env", ".yml", ".yaml", ".ini", ".cfg", ".conf", ".properties", ".toml", ".sh", ".bash", ".zsh"}
 
 _PLACEHOLDER_HINTS = (
     "example",
@@ -74,6 +106,38 @@ _PLACEHOLDER_HINTS = (
     "1234567890",
     "test_key",
 )
+
+
+# "access-token-required" and "passwordResetRequested" are words, not credentials.
+_WORDS_RE = re.compile(r"(?:[A-Z]?[a-z]+|[A-Z]+)(?:[-_/.](?:[A-Z]?[a-z]+|[A-Z]+))+|[a-z]+(?:[A-Z][a-z]{2,})+")
+
+
+# TOKEN_SHA256, secret_id or PASSWORD_URL name something about a credential rather than the credential.
+_ABOUT_RE = re.compile(r"(?:sha_?\d*|md5|hash|digest|checksum|fingerprint|_id|_ur[li]|endpoint|_name|_path|_file|_type)$", re.IGNORECASE)
+
+
+def _looks_random(name: str, value: str) -> bool:
+    if _ABOUT_RE.search(name):
+        return False
+    if any(hint in value.lower() for hint in _PLACEHOLDER_HINTS) or _WORDS_RE.fullmatch(value):
+        return False
+    return shannon_entropy(value) >= 3.5
+
+
+def _is_real_password(value: str) -> bool:
+    if value[0] in "$<{[%*" or any(hint in value.lower() for hint in (*_PLACEHOLDER_HINTS, "password", "secret")):
+        return False
+    return shannon_entropy(value) >= 2.75
+
+
+def _is_filler(token: str) -> bool:
+    """Whether a provider-shaped token is documentation filler such as ghp_xxxxxxxx."""
+    return not token.startswith("-----") and len(set(token[-16:].lower())) <= 3
+
+
+def _is_settings_file(rel: Path) -> bool:
+    name = rel.name.lower()
+    return rel.suffix.lower() in _SETTINGS_EXTS or name.startswith((".env", "dockerfile")) or name == ".npmrc"
 
 
 def shannon_entropy(value: str) -> float:
@@ -102,6 +166,11 @@ def redact_secret(raw: str) -> str:
     return f"{prefix}****{suffix}"
 
 
+def mask_unknown(raw: str) -> str:
+    """Mask a value of no known format. Half of a 16-character password would be too much to show."""
+    return f"****{raw[-4:]}" if len(raw) >= 32 else "****"
+
+
 def _is_binary_file(path: Path) -> bool:
     if path.suffix.lower() in _BINARY_EXTS:
         return True
@@ -115,23 +184,14 @@ def _is_binary_file(path: Path) -> bool:
 
 def _is_tracked_env_file(rel: Path) -> bool:
     name = rel.name.lower()
-    if name in _ENV_SAFE_NAMES:
+    if name.endswith(_ENV_SAFE_SUFFIXES):
         return False
     return name == ".env" or name.startswith(".env.")
 
 
 def _gitignore_covers_env(repo_path: Path) -> bool:
-    gi = repo_path / ".gitignore"
-    if not gi.is_file():
-        return False
-    lines = [
-        ln.strip()
-        for ln in gi.read_text(encoding="utf-8", errors="ignore").splitlines()
-        if ln.strip() and not ln.strip().startswith("#")
-    ]
-    has_env = any(ln in {".env", "**/.env", "*.env"} for ln in lines)
-    has_env_wild = any(ln in {".env.*", "**/.env.*", ".env*"} for ln in lines)
-    return has_env and has_env_wild
+    patterns = _load_gitignore_patterns(repo_path)
+    return all(_matches_gitignore(name, patterns) for name in (".env", ".env.local", ".env.production"))
 
 
 class SecretsCheck(BaseCheck):
@@ -149,7 +209,7 @@ class SecretsCheck(BaseCheck):
         secret_hit_count = 0
 
         for rel in files:
-            rel_posix = rel.as_posix()
+            rel_posix = display_path(rel)
             if rel.name.lower() in _LOCKFILES:
                 continue
 
@@ -178,6 +238,7 @@ class SecretsCheck(BaseCheck):
             except OSError:
                 continue
 
+            settings_file = _is_settings_file(rel)
             for line_no, line in enumerate(lines, start=1):
                 if _SUPPRESSION_RE.search(line):
                     continue
@@ -186,6 +247,8 @@ class SecretsCheck(BaseCheck):
                 for rule_id, label, pattern in _PROVIDER_PATTERNS:
                     for match in pattern.finditer(line):
                         raw_val = match.group(1)
+                        if _is_filler(raw_val):
+                            continue
                         masked = redact_secret(raw_val)
                         has_exposed_secret = True
                         secret_hit_count += 1
@@ -206,27 +269,31 @@ class SecretsCheck(BaseCheck):
                 if matched_on_line:
                     continue
 
-                for match in _ASSIGNMENT_RE.finditer(line):
-                    var_name, raw_val = match.group(1), match.group(2)
-                    low_val = raw_val.lower()
-                    if any(hint in low_val for hint in _PLACEHOLDER_HINTS):
-                        continue
-                    if shannon_entropy(raw_val) >= 3.5:
-                        masked = redact_secret(raw_val)
-                        has_exposed_secret = True
-                        secret_hit_count += 1
-                        findings.append(
-                            Finding(
-                                id=f"secret-high-entropy-{secret_hit_count}",
-                                check=self.name,
-                                severity=Severity.HIGH,
-                                title="High-entropy secret assignment detected",
-                                message=f"Suspicious high-entropy value for '{var_name}' ({masked}) in {rel_posix} at line {line_no}.",
-                                file_path=rel_posix,
-                                line=line_no,
-                                evidence=f"{var_name}={masked}",
-                            )
+                candidates = [(m.group(1), m.group(2)) for m in _ASSIGNMENT_RE.finditer(line) if _looks_random(m.group(1), m.group(2))]
+                if not candidates and settings_file and (m := _BARE_ASSIGNMENT_RE.match(line)):
+                    value = m.group(2)
+                    if _looks_random(m.group(1), value) and re.search(r"\d", value) and re.search(r"[A-Za-z]", value):
+                        candidates.append((m.group(1), value))
+                for m in _DATABASE_URL_RE.finditer(line):
+                    if m.group(3).lower() not in _LOCAL_HOSTS and "example" not in m.group(3).lower() and _is_real_password(m.group(2)):
+                        candidates.append((f"{m.group(1)} URL password", m.group(2)))
+
+                for var_name, raw_val in candidates:
+                    masked = mask_unknown(raw_val)
+                    has_exposed_secret = True
+                    secret_hit_count += 1
+                    findings.append(
+                        Finding(
+                            id=f"secret-high-entropy-{secret_hit_count}",
+                            check=self.name,
+                            severity=Severity.HIGH,
+                            title="High-entropy secret assignment detected",
+                            message=f"Suspicious high-entropy value for '{var_name}' ({masked}) in {rel_posix} at line {line_no}.",
+                            file_path=rel_posix,
+                            line=line_no,
+                            evidence=f"{var_name}={masked}",
                         )
+                    )
 
         if tracked_env_files:
             fixes.append(

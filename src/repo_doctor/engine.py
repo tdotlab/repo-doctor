@@ -8,10 +8,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 from repo_doctor.checks import ALL_CHECKS, CHECKS_BY_NAME, AuditContext
-from repo_doctor.checks.license import _find_license_file
+from repo_doctor.checks.license import can_add_mit
 from repo_doctor.checks.readme import _find_readme
 from repo_doctor.checks.secrets import _gitignore_covers_env
-from repo_doctor.git_utils import TargetError, resolve_target
+from repo_doctor.git_utils import TargetError, hide_credentials, resolve_target
 from repo_doctor.models import (
     SEVERITY_ORDER,
     ApplyResult,
@@ -172,7 +172,7 @@ class AuditEngine:
             summary = _build_summary(resolved.repo_name, score, grade, capped, results, fix_list)
             return AuditReport(
                 repo_name=resolved.repo_name,
-                target=config.target,
+                target=hide_credentials(config.target),
                 commit_sha=resolved.commit_sha,
                 audited_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 overall_score=score,
@@ -235,17 +235,24 @@ def _compute_safe_fix_plan(repo_path: Path, repo_name: str) -> dict[str, tuple[F
     # 1. gitignore_env
     if not _gitignore_covers_env(repo_path):
         gi_path = repo_path / ".gitignore"
-        existing = gi_path.read_text(encoding="utf-8", errors="ignore") if gi_path.is_file() else ""
+        # newline="" and surrogateescape keep the file's own line endings and any odd bytes exactly as they are.
+        existing = ""
+        if gi_path.is_file():
+            with gi_path.open(encoding="utf-8", errors="surrogateescape", newline="") as fh:
+                existing = fh.read()
         separator = "" if (not existing or existing.endswith("\n")) else "\n"
         extra_newline = "\n" if existing.strip() else ""
-        new_content = f"{existing}{separator}{extra_newline}{_ENV_GITIGNORE_BLOCK}"
+        addition = f"{separator}{extra_newline}{_ENV_GITIGNORE_BLOCK}"
+        if "\r\n" in existing:
+            addition = addition.replace("\n", "\r\n")
+        new_content = existing + addition
         action = "append" if gi_path.is_file() else "create"
         patch = FixPatch(
             fix_id="gitignore_env",
             title="Add .env rules to .gitignore",
             file_path=".gitignore",
             action=action,
-            diff_preview=_make_unified_diff(".gitignore", existing, new_content),
+            diff_preview=_make_unified_diff(".gitignore", existing, new_content).encode("utf-8", "replace").decode("utf-8"),
             rationale="Prevents accidental commits of .env credential files while keeping .env.example allowed.",
             safe=True,
         )
@@ -267,7 +274,7 @@ def _compute_safe_fix_plan(repo_path: Path, repo_name: str) -> dict[str, tuple[F
         plan["scaffold_readme"] = (patch, readme_path, new_content)
 
     # 3. add_license
-    if _find_license_file(repo_path) is None:
+    if can_add_mit(repo_path):
         lic_path = repo_path / "LICENSE"
         year = datetime.now(timezone.utc).year
         new_content = _MIT_LICENSE_TEMPLATE.format(year=year, repo_name=repo_name)
@@ -344,7 +351,13 @@ def apply_safe_fixes(
                 skipped.append(fid)
                 continue
 
-            dest_path.write_text(new_content, encoding="utf-8")
+            # A link could lead the write outside the repository.
+            if dest_path.is_symlink():
+                rejected.append({"fix_id": fid, "reason": f"{dest_path.name} is a symbolic link; edit its target yourself."})
+                continue
+
+            with dest_path.open("w", encoding="utf-8", errors="surrogateescape", newline="") as fh:
+                fh.write(new_content)
             applied.append(fid)
 
         if not confirm:

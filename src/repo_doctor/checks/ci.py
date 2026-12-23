@@ -14,7 +14,8 @@ from repo_doctor.models import CheckResult, CheckStatus, Finding, FixItem, Sever
 
 _TEST_CMD_RE = re.compile(
     r"\b(pytest|unittest|npm\s+test|npm\s+run\s+test|yarn\s+test|pnpm\s+test|vitest|jest|"
-    r"go\s+test|cargo\s+test|make\s+test|tox|nox|mvn\s+test|gradle\s+test|rspec|phpunit)\b",
+    r"go\s+test|cargo\s+(?:nextest|test)|make\s+(?:test|check)|tox|nox|mvnw?\s+(?:test|verify)|gradlew?\s+(?:test|check|build)|"
+    r"rspec|phpunit|bun\s+(?:run\s+)?test|deno\s+test|dotnet\s+test|swift\s+test|flutter\s+test|mix\s+test|ctest|node\s+--test)\b",
     re.IGNORECASE,
 )
 _LINT_CMD_RE = re.compile(
@@ -59,19 +60,35 @@ def _has_push_or_pr_trigger(doc: dict[str, Any]) -> bool:
 
 
 def _extract_run_strings(node: Any) -> list[str]:
+    """Every string in the document. Each container is visited once, so aliases cannot loop or multiply."""
     out: list[str] = []
-    if isinstance(node, str):
-        out.append(node)
-    elif isinstance(node, list):
-        for item in node:
-            out.extend(_extract_run_strings(item))
-    elif isinstance(node, dict):
-        for k, v in node.items():
-            if k in {"run", "script", "command", "uses"}:
-                out.extend(_extract_run_strings(v))
-            else:
-                out.extend(_extract_run_strings(v))
+    seen: set[int] = set()
+    stack = [node]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            out.append(item)
+        elif isinstance(item, (list, dict)) and id(item) not in seen:
+            seen.add(id(item))
+            stack.extend(item.values() if isinstance(item, dict) else item)
     return out
+
+
+def _parse_ci_yaml(raw_text: str) -> Any:
+    """The CI document, reading every scalar as text.
+
+    BaseLoader keeps `on:` a string and accepts tags such as GitLab's !reference, which safe_load calls a syntax
+    error. A GitLab file may also start with a separate `spec:` document; the last mapping holds the jobs.
+    """
+    docs = [d for d in yaml.load_all(raw_text, Loader=yaml.BaseLoader) if d not in (None, "")]
+    return next((d for d in reversed(docs) if isinstance(d, dict)), docs[-1] if docs else None)
+
+
+def _describe_yaml_error(exc: Exception) -> str:
+    """Where and why parsing failed, without the source line, which could hold a credential."""
+    mark = getattr(exc, "problem_mark", None)
+    reason = getattr(exc, "problem", None) or type(exc).__name__
+    return f"{reason} (line {mark.line + 1}, column {mark.column + 1})" if mark else str(reason)
 
 
 class CiCheck(BaseCheck):
@@ -138,8 +155,8 @@ class CiCheck(BaseCheck):
                 continue
 
             try:
-                doc = yaml.safe_load(raw_text)
-            except yaml.YAMLError as exc:
+                doc = _parse_ci_yaml(raw_text)
+            except (yaml.YAMLError, RecursionError, ValueError, TypeError) as exc:
                 yaml_errors += 1
                 findings.append(
                     Finding(
@@ -147,7 +164,7 @@ class CiCheck(BaseCheck):
                         check=self.name,
                         severity=Severity.HIGH,
                         title="Invalid YAML syntax in CI configuration",
-                        message=f"Failed to parse {rel_path}: {exc}",
+                        message=f"Failed to parse {rel_path}: {_describe_yaml_error(exc)}",
                         file_path=rel_path,
                     )
                 )

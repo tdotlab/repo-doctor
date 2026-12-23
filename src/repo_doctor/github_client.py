@@ -24,6 +24,7 @@ def resolve_github_token() -> Optional[str]:
             capture_output=True,
             text=True,
             timeout=5,
+            stdin=subprocess.DEVNULL,
             check=False,
         )
         if proc.returncode == 0 and proc.stdout.strip():
@@ -55,7 +56,8 @@ class GitHubClient:
     def _get(self, path: str, params: Optional[dict[str, Any]] = None) -> Any:
         url = f"{self.BASE_URL}{path}"
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            # GitHub answers 301 for a renamed repository; httpx drops the token if a redirect leaves the host.
+            with httpx.Client(timeout=self.timeout, follow_redirects=True) as client:
                 resp = client.get(url, headers=self._headers(), params=params)
         except httpx.HTTPError as exc:
             raise GitHubAPIError(f"GitHub network error: {exc}") from exc
@@ -66,7 +68,7 @@ class GitHubClient:
             raise GitHubAPIError("GitHub API rate limit or permission error (403 Forbidden).")
         if resp.status_code == 404:
             raise GitHubAPIError(f"GitHub resource not found (404): {path}")
-        if resp.status_code >= 400:
+        if resp.status_code >= 300:
             raise GitHubAPIError(f"GitHub API returned HTTP {resp.status_code}.")
 
         try:

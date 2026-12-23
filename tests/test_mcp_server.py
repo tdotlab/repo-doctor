@@ -174,7 +174,7 @@ class TestMcpServer(unittest.TestCase):
 
     def test_streamable_http_transport(self):
         app = create_http_app()
-        client = TestClient(app)
+        client = TestClient(app, base_url="http://127.0.0.1:8080")
         resp = client.post(
             "/mcp",
             json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},

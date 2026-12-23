@@ -5,12 +5,15 @@ from __future__ import annotations
 import re
 from pathlib import Path
 from typing import Optional
+from urllib.parse import unquote
 
 from repo_doctor.checks.base import AuditContext, BaseCheck
 from repo_doctor.models import CheckResult, CheckStatus, Finding, FixItem, Severity
 
 _README_CANDIDATES = ("README.md", "README.rst", "README.txt", "README")
-_MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+# [text](target "title"), where the target may be <in brackets> or hold one pair of parentheses.
+_MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(\s*(<[^>]*>|(?:[^()\s]|\([^()\s]*\))+)(?:\s+[^)]*)?\)")
+_CODE_SPAN_RE = re.compile(r"(`+)(?!`).*?(?<!`)\1(?!`)")
 _CODE_FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
 _EXTERNAL_PREFIXES = ("http://", "https://", "mailto:", "tel:", "data:", "#")
 
@@ -30,7 +33,7 @@ def _has_title_and_description(text: str) -> bool:
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     if not lines:
         return False
-    has_heading = any(ln.startswith("#") for ln in lines[:5]) or (
+    has_heading = any(ln.startswith("#") or re.search(r"<h1\b", ln, re.I) for ln in lines[:5]) or (
         len(lines) >= 2 and set(lines[1]) <= {"=", "-"} and len(lines[1]) >= 3
     )
     body_lines = [ln for ln in lines if not ln.startswith("#") and not set(ln) <= {"=", "-"}]
@@ -59,20 +62,29 @@ def _find_broken_relative_links(repo_path: Path, readme_path: Path, text: str) -
             continue
         if in_fence:
             continue
-        for match in _MD_LINK_RE.finditer(line):
+        # Blank out inline code: `[text](path)` there is an example, not a link.
+        for match in _MD_LINK_RE.finditer(_CODE_SPAN_RE.sub(lambda m: " " * len(m.group()), line)):
             raw_target = match.group(1).strip()
             if not raw_target:
                 continue
-            # Strip optional title after space: (path "title")
-            target = raw_target.split()[0].strip("<>")
+            target = raw_target.strip("<>").strip()
             if target.startswith(_EXTERNAL_PREFIXES):
                 continue
             # Strip query and anchor fragment
             clean_path = target.split("#", 1)[0].split("?", 1)[0]
             if not clean_path:
                 continue
-            resolved = (readme_path.parent / clean_path).resolve()
-            if not resolved.exists():
+            # A leading slash means the repository root on GitHub, and %20 stands for a space.
+            decoded = unquote(clean_path)
+            base = repo_path if decoded.startswith("/") else readme_path.parent
+            try:
+                resolved = (base / decoded.lstrip("/")).resolve()
+                if not resolved.is_relative_to(repo_path.resolve()):
+                    continue  # ../../issues and the like point at GitHub pages, not files
+                missing = not resolved.exists()
+            except (OSError, ValueError):
+                missing = True
+            if missing:
                 broken.append((idx, target))
     return broken
 
