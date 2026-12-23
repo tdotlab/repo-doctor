@@ -98,8 +98,9 @@ def render_terminal(
             if f.file_path:
                 loc = f" ({f.file_path}:{f.line})" if f.line else f" ({f.file_path})"
             sev_style = _SEV_STYLE[f.severity]
+            detail = f"{f.title}{loc} — {f.message}"
             console.print(
-                f"  [{sev_style}][{f.severity.value}][/{sev_style}] {f.check}: {escape(f"{f.title}{loc} — {f.message}")}"
+                f"  [{sev_style}][{f.severity.value}][/{sev_style}] {f.check}: {escape(detail)}"
             )
             if verbose and f.evidence:
                 console.print(f"      evidence: {escape(f.evidence)}")
