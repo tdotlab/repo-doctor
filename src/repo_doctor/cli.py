@@ -96,7 +96,7 @@ def cli(
 
     try:
         report = audit_repo(config)
-    except TargetError as exc:
+    except (TargetError, OSError) as exc:
         click.echo(f"Error: {exc}", err=True)
         sys.exit(2)
 
@@ -109,8 +109,12 @@ def cli(
         rendered = render_terminal(report, no_color=no_color, verbose=verbose)
 
     if out_path is not None:
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(rendered, encoding="utf-8")
+        try:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(rendered, encoding="utf-8")
+        except OSError as exc:
+            click.echo(f"Error: could not write {out_path}: {exc.strerror or exc}", err=True)
+            sys.exit(2)
     else:
         click.echo(rendered, nl=False if rendered.endswith("\n") else True)
 
@@ -119,6 +123,9 @@ def cli(
 
 
 def main() -> None:
+    # A redirected Windows console uses a code page without the box-drawing characters in the report.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
     cli(prog_name="repo-doctor")
 
 

@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import shutil
+import signal
 import subprocess
 import sys
 import tomllib
@@ -11,9 +14,15 @@ from pathlib import Path
 from typing import Optional
 
 from repo_doctor.checks.base import AuditContext, BaseCheck
+from repo_doctor.git_utils import display_path
 from repo_doctor.models import CheckResult, CheckStatus, Finding, FixItem, Severity
 
 _TEST_DIRS = {"tests", "test", "__tests__", "spec"}
+_SOURCE_EXTS = {
+    ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".go", ".rs", ".rb", ".java", ".kt", ".cs", ".php",
+    ".c", ".cc", ".cpp", ".swift", ".lua", ".sh", ".ex", ".exs", ".dart",
+}
+_PYTEST_STYLE_RE = re.compile(r"^(?:async\s+)?def\s+test_|^\s*(?:import|from)\s+pytest\b", re.MULTILINE)
 
 
 def _is_test_file(rel: Path) -> bool:
@@ -30,7 +39,7 @@ def _is_test_file(rel: Path) -> bool:
         return True
     if ".test." in lower or ".spec." in lower:
         return True
-    if parts & _TEST_DIRS and rel.suffix in {".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".rb", ".java"}:
+    if parts & _TEST_DIRS and rel.suffix in _SOURCE_EXTS:
         return True
     return False
 
@@ -72,9 +81,9 @@ def _detect_test_configs(repo_path: Path) -> list[str]:
     if pyproject.is_file():
         try:
             data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-            if "pytest" in data.get("tool", {}):
+            if "pytest" in (data.get("tool") or {}):
                 configs.append("pyproject.toml [tool.pytest]")
-        except (OSError, ValueError):
+        except (OSError, ValueError, TypeError, RecursionError):
             pass
 
     setup_cfg = repo_path / "setup.cfg"
@@ -86,10 +95,11 @@ def _detect_test_configs(repo_path: Path) -> list[str]:
     if pkg_json.is_file():
         try:
             pkg = json.loads(pkg_json.read_text(encoding="utf-8"))
-            test_script = pkg.get("scripts", {}).get("test", "")
+            scripts = pkg.get("scripts") if isinstance(pkg, dict) else None
+            test_script = scripts.get("test", "") if isinstance(scripts, dict) else ""
             if isinstance(test_script, str) and test_script.strip() and "no test specified" not in test_script.lower():
                 configs.append("package.json [scripts.test]")
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             pass
 
     return configs
@@ -98,8 +108,14 @@ def _detect_test_configs(repo_path: Path) -> list[str]:
 def _select_test_command(repo_path: Path, configs: list[str], test_files: list[Path]) -> Optional[list[str]]:
     has_python_tests = any(f.suffix == ".py" for f in test_files)
     if has_python_tests:
-        if shutil.which("pytest") and any("pytest" in c for c in configs):
-            return ["pytest"]
+        # unittest collects nothing from pytest-style functions and, before Python 3.12, still reports success.
+        wants_pytest = any("pytest" in c for c in configs) or any(
+            _PYTEST_STYLE_RE.search((repo_path / f).read_text(encoding="utf-8", errors="ignore"))
+            for f in test_files
+            if f.suffix == ".py"
+        )
+        if wants_pytest:
+            return ["pytest"] if shutil.which("pytest") else None
         return [sys.executable, "-m", "unittest", "discover", "-s", "tests"] if (repo_path / "tests").is_dir() else [sys.executable, "-m", "unittest", "discover"]
     if (repo_path / "package.json").is_file() and shutil.which("npm"):
         return ["npm", "test"]
@@ -108,6 +124,45 @@ def _select_test_command(repo_path: Path, configs: list[str], test_files: list[P
     if (repo_path / "Cargo.toml").is_file() and shutil.which("cargo"):
         return ["cargo", "test"]
     return None
+
+
+def _run_suite(cmd: list[str], cwd: Path, timeout: int) -> subprocess.CompletedProcess[str]:
+    """Run the suite in its own process group, so a timeout also ends whatever the suite started."""
+    executable = shutil.which(cmd[0]) or cmd[0]  # npm is npm.cmd on Windows
+    proc = subprocess.Popen(
+        [executable, *cmd[1:]],
+        cwd=str(cwd),
+        stdin=subprocess.DEVNULL,  # never the MCP protocol stream
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        encoding="utf-8",
+        errors="replace",
+        start_new_session=os.name != "nt",
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except BaseException:
+        if os.name != "nt":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        proc.kill()
+        proc.wait()
+        for pipe in (proc.stdout, proc.stderr):
+            pipe.close()
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
+
+def _not_run(reason: str) -> Finding:
+    return Finding(
+        id="tests-not-executed",
+        check="tests",
+        severity=Severity.MEDIUM,
+        title="Test suite was not executed",
+        message=f"--run-tests was requested, but nothing ran. {reason}",
+    )
 
 
 class TestsCheck(BaseCheck):
@@ -128,7 +183,7 @@ class TestsCheck(BaseCheck):
         metadata: dict[str, object] = {
             "test_file_count": len(test_files),
             "non_empty_test_file_count": len(non_empty_test_files),
-            "empty_test_files": [f.as_posix() for f in empty_test_files],
+            "empty_test_files": [display_path(f) for f in empty_test_files],
             "runner_configs": configs,
             "executed": False,
         }
@@ -191,8 +246,8 @@ class TestsCheck(BaseCheck):
                     check=self.name,
                     severity=Severity.MEDIUM,
                     title="Empty test file detected",
-                    message=f"Test file '{ef.as_posix()}' has no executable test code.",
-                    file_path=ef.as_posix(),
+                    message=f"Test file '{display_path(ef)}' has no executable test code.",
+                    file_path=display_path(ef),
                 )
             )
         if empty_test_files:
@@ -202,10 +257,10 @@ class TestsCheck(BaseCheck):
                     check=self.name,
                     severity=Severity.MEDIUM,
                     title="Implement or remove empty test files",
-                    target=empty_test_files[0].as_posix(),
+                    target=display_path(empty_test_files[0]),
                     rationale="Empty test files give a false sense of coverage.",
                     action_steps=[
-                        f"Add real test cases to or delete empty test file '{ef.as_posix()}'."
+                        f"Add real test cases to or delete empty test file '{display_path(ef)}'."
                         for ef in empty_test_files[:5]
                     ],
                     auto_fixable=False,
@@ -246,14 +301,7 @@ class TestsCheck(BaseCheck):
                 metadata["executed"] = True
                 metadata["command"] = " ".join(cmd)
                 try:
-                    proc = subprocess.run(
-                        cmd,
-                        cwd=str(context.repo_path),
-                        capture_output=True,
-                        text=True,
-                        timeout=context.config.test_timeout,
-                        check=False,
-                    )
+                    proc = _run_suite(cmd, context.repo_path, context.config.test_timeout)
                     metadata["exit_code"] = proc.returncode
                     metadata["passed"] = proc.returncode == 0
                     if proc.returncode != 0:
@@ -283,6 +331,9 @@ class TestsCheck(BaseCheck):
                             )
                         )
                         score = max(0, score - 8)
+                except OSError as exc:
+                    metadata["executed"] = False
+                    findings.append(_not_run(f"`{cmd[0]}` could not be started: {exc.strerror or exc}."))
                 except subprocess.TimeoutExpired:
                     run_failed = True
                     metadata["exit_code"] = -1
@@ -297,6 +348,8 @@ class TestsCheck(BaseCheck):
                         )
                     )
                     score = max(0, score - 8)
+            else:
+                findings.append(_not_run("No installed runner fits these tests (for example, pytest-style tests without pytest)."))
 
         score = min(score, self.max_score)
         if run_failed or not non_empty_test_files or score < 10:

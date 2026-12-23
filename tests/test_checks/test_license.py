@@ -23,11 +23,17 @@ class TestLicenseCheck(unittest.TestCase):
         self.assertEqual(res.raw_score, 10)
         self.assertEqual(res.metadata.get("detected_spdx"), "MIT")
 
-    def test_broken_repo_flags_missing_license_with_autofix(self):
+    def test_missing_license_offers_mit_only_when_nothing_else_is_declared(self):
+        # The fixture's pyproject.toml says Apache-2.0, so an MIT file would contradict it.
         res = LicenseCheck().run(_ctx(FIXTURES / "broken_repo"))
         self.assertEqual(res.status, CheckStatus.FAIL)
         self.assertEqual(res.raw_score, 0)
-        self.assertTrue(any(fx.id == "add_license" and fx.auto_fixable for fx in res.fixes))
+        fix = next(fx for fx in res.fixes if fx.id == "add_license")
+        self.assertFalse(fix.auto_fixable)
+        self.assertIn("Apache-2.0", fix.action_steps[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            res = LicenseCheck().run(_ctx(Path(tmp)))
+            self.assertTrue(any(fx.id == "add_license" and fx.auto_fixable for fx in res.fixes))
 
     def test_license_manifest_mismatch_flagged(self):
         with tempfile.TemporaryDirectory() as tmp:

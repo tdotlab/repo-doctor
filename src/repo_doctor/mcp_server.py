@@ -8,6 +8,7 @@ import logging
 import sys
 import uuid
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 from repo_doctor import __version__
 from repo_doctor.engine import (
@@ -30,6 +31,9 @@ logger.setLevel(logging.INFO)
 logger.propagate = False
 
 SUPPORTED_PROTOCOL_VERSION = "2025-03-26"
+SUPPORTED_PROTOCOL_VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18"}
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+MAX_HTTP_SESSIONS = 64
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
@@ -174,6 +178,22 @@ PROMPT_DEFINITIONS: list[dict[str, Any]] = [
 ]
 
 
+_JSON_TYPES: dict[str, type | tuple[type, ...]] = {"string": str, "boolean": bool, "integer": int, "array": list}
+
+
+def _check_arguments(name: str, args: dict[str, Any]) -> None:
+    """Hold arguments to the tool's own schema. bool("false") is True, which once ran tests and wrote files."""
+    schema = next((t["inputSchema"]["properties"] for t in TOOL_DEFINITIONS if t["name"] == name), {})
+    for key, value in args.items():
+        if key not in schema:
+            raise ValueError(f"Unknown argument for {name}: {key}")
+        kind = schema[key]["type"]
+        if not isinstance(value, _JSON_TYPES[kind]) or (kind == "integer" and isinstance(value, bool)):
+            raise ValueError(f"Argument '{key}' of {name} must be of type {kind}.")
+        if kind == "array" and not all(isinstance(v, str) for v in value):
+            raise ValueError(f"Argument '{key}' of {name} must be a list of strings.")
+
+
 class RepoDoctorMCPServer:
     """Stateful MCP JSON-RPC 2.0 handler wrapping the shared repo-doctor core engine."""
 
@@ -192,6 +212,7 @@ class RepoDoctorMCPServer:
 
     def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         try:
+            _check_arguments(name, args)
             if name == "audit_repo":
                 cfg = AuditConfig(
                     target=str(args.get("target", ".")),
@@ -208,12 +229,11 @@ class RepoDoctorMCPServer:
                 }
 
             if name == "check_readme":
-                res = run_single_check("readme", target=str(args.get("target", ".")), no_network=True)
+                res = run_single_check("readme", target=str(args.get("target", ".")))
             elif name == "check_tests":
                 res = run_single_check(
                     "tests",
                     target=str(args.get("target", ".")),
-                    no_network=True,
                     run_tests=bool(args.get("run_tests", False)),
                 )
             elif name == "check_ci":
@@ -223,9 +243,9 @@ class RepoDoctorMCPServer:
                     no_network=bool(args.get("no_network", False)),
                 )
             elif name == "check_license":
-                res = run_single_check("license", target=str(args.get("target", ".")), no_network=True)
+                res = run_single_check("license", target=str(args.get("target", ".")))
             elif name == "check_secrets":
-                res = run_single_check("secrets", target=str(args.get("target", ".")), no_network=True)
+                res = run_single_check("secrets", target=str(args.get("target", ".")))
             elif name == "check_stale_issues":
                 res = run_single_check(
                     "stale_issues",
@@ -256,7 +276,9 @@ class RepoDoctorMCPServer:
                 "structuredContent": model_to_dict(res),
                 "isError": False,
             }
-        except (TargetError, ValueError, TypeError) as exc:
+        except Exception as exc:  # one failed call must not end the server for the client
+            if not isinstance(exc, (TargetError, ValueError, TypeError)):
+                logger.exception("Tool %s failed", name)
             return {
                 "content": [{"type": "text", "text": json.dumps({"error": str(exc)})}],
                 "isError": True,
@@ -333,15 +355,18 @@ class RepoDoctorMCPServer:
         req_id = message.get("id")
         params = message.get("params") or {}
 
-        # Notifications have no `id` and expect no response
-        if req_id is None and isinstance(method, str) and method.startswith("notifications/"):
+        # Notifications have no `id` and never get a response
+        if "id" not in message:
             return None
+        if not isinstance(params, dict):
+            return self._error(req_id, -32602, "Parameters must be an object.")
 
         if method == "initialize":
+            asked = params.get("protocolVersion")
             return self._ok(
                 req_id,
                 {
-                    "protocolVersion": SUPPORTED_PROTOCOL_VERSION,
+                    "protocolVersion": asked if asked in SUPPORTED_PROTOCOL_VERSIONS else SUPPORTED_PROTOCOL_VERSION,
                     "capabilities": {
                         "tools": {"listChanged": False},
                         "resources": {"subscribe": False, "listChanged": False},
@@ -392,38 +417,73 @@ class RepoDoctorMCPServer:
         return self._error(req_id, -32601, f"Method not found: {method}")
 
 
+def _handle_body(server: RepoDoctorMCPServer, body: Any) -> Any:
+    """Answer one message or a batch; None when nothing in it expects an answer."""
+    if isinstance(body, list) and body:
+        return [r for item in body if (r := server.handle_message(item)) is not None] or None
+    return server.handle_message(body)
+
+
 def run_stdio(server: Optional[RepoDoctorMCPServer] = None) -> None:
     """Run MCP server over newline-delimited JSON-RPC 2.0 on stdin/stdout."""
     srv = server or RepoDoctorMCPServer()
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8", errors="replace")  # the protocol is UTF-8 on every platform
     for raw_line in sys.stdin:
         line = raw_line.strip()
         if not line:
             continue
         try:
             msg = json.loads(line)
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, RecursionError) as exc:
             err = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}}
             sys.stdout.write(json.dumps(err) + "\n")
             sys.stdout.flush()
             continue
 
-        resp = srv.handle_message(msg)
+        resp = _handle_body(srv, msg)
         if resp is not None:
             sys.stdout.write(json.dumps(resp) + "\n")
             sys.stdout.flush()
 
 
-def create_http_app(server: Optional[RepoDoctorMCPServer] = None) -> Any:
-    """Create a Starlette ASGI app implementing MCP Streamable HTTP on /mcp."""
+def _host_name(value: str) -> str:
+    """The host of an Origin or Host header, without scheme or port."""
+    try:
+        return (urlsplit(value if "://" in value else "//" + value).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def create_http_app(server: Optional[RepoDoctorMCPServer] = None, allowed_hosts: Optional[set[str]] = None) -> Any:
+    """Create a Starlette ASGI app implementing MCP Streamable HTTP on /mcp.
+
+    Any web page can send requests to a server on this computer, and a tool here can run a repository's tests. So a
+    request must name an allowed host, must not come from another site's page, and must be declared as JSON, which a
+    page cannot do across sites without permission. allowed_hosts=None allows loopback names only; an empty set
+    turns the host check off, for a server bound to a network address on purpose.
+    """
     from starlette.applications import Starlette
+    from starlette.concurrency import run_in_threadpool
     from starlette.requests import Request
     from starlette.responses import JSONResponse, Response
     from starlette.routing import Route
 
     srv = server or RepoDoctorMCPServer()
     sessions: dict[str, RepoDoctorMCPServer] = {}
+    hosts = LOOPBACK_HOSTS if allowed_hosts is None else allowed_hosts
+
+    def refuse(status: int, message: str) -> Response:
+        return JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": message}}, status_code=status)
 
     async def mcp_endpoint(request: Request) -> Response:
+        host, origin = _host_name(request.headers.get("host", "")), request.headers.get("origin")
+        if hosts and host not in hosts:
+            return refuse(403, "Host not allowed.")
+        if origin is not None and _host_name(origin) not in LOOPBACK_HOSTS | hosts:
+            return refuse(403, "Origin not allowed.")
+        if request.method == "POST" and request.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
+            return refuse(415, "Content-Type must be application/json.")
         if request.method == "GET":
             return JSONResponse(
                 {"server": "repo-doctor-mcp", "version": __version__, "transport": "streamable-http"}
@@ -436,27 +496,29 @@ def create_http_app(server: Optional[RepoDoctorMCPServer] = None) -> Any:
 
         try:
             body = await request.json()
-        except ValueError:
+        except (ValueError, RecursionError):
             return JSONResponse(
                 {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Invalid JSON body."}},
                 status_code=400,
             )
 
         sid = request.headers.get("Mcp-Session-Id")
-        if sid and sid in sessions:
+        if isinstance(body, dict) and body.get("method") == "initialize":
+            # Each session keeps its own latest report.
+            sid, active_srv = uuid.uuid4().hex, RepoDoctorMCPServer()
+            sessions[sid] = active_srv
+            while len(sessions) > MAX_HTTP_SESSIONS:
+                del sessions[next(iter(sessions))]
+        elif sid is None:
+            active_srv = srv
+        elif sid in sessions:
             active_srv = sessions[sid]
         else:
-            active_srv = srv
-            if isinstance(body, dict) and body.get("method") == "initialize":
-                sid = uuid.uuid4().hex
-                sessions[sid] = active_srv
+            return refuse(404, "Unknown session; initialize again.")
 
         headers = {"Mcp-Session-Id": sid} if sid else {}
-        if isinstance(body, list):
-            responses = [r for item in body if (r := active_srv.handle_message(item)) is not None]
-            return JSONResponse(responses, headers=headers)
-
-        resp = active_srv.handle_message(body)
+        # An audit can take minutes; other sessions keep working meanwhile.
+        resp = await run_in_threadpool(_handle_body, active_srv, body)
         if resp is None:
             return Response(status_code=202, headers=headers)
         return JSONResponse(resp, headers=headers)
@@ -485,7 +547,9 @@ def main(argv: Optional[list[str]] = None) -> None:
         import uvicorn
 
         logger.info("Starting repo-doctor-mcp streamable-http on http://%s:%d/mcp", args.host, args.port)
-        app = create_http_app()
+        app = create_http_app(allowed_hosts=None if args.host in LOOPBACK_HOSTS else set())
+        if args.host not in LOOPBACK_HOSTS:
+            logger.warning("Listening on %s: anyone who can reach it can audit files and run tests here. There is no sign-in.", args.host)
         uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 
 
