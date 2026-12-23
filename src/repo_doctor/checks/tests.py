@@ -109,13 +109,15 @@ def _select_test_command(repo_path: Path, configs: list[str], test_files: list[P
     has_python_tests = any(f.suffix == ".py" for f in test_files)
     if has_python_tests:
         # unittest collects nothing from pytest-style functions and, before Python 3.12, still reports success.
-        wants_pytest = any("pytest" in c for c in configs) or any(
+        needs_pytest = any(
             _PYTEST_STYLE_RE.search((repo_path / f).read_text(encoding="utf-8", errors="ignore"))
             for f in test_files
             if f.suffix == ".py"
         )
-        if wants_pytest:
-            return ["pytest"] if shutil.which("pytest") else None
+        if shutil.which("pytest") and (needs_pytest or any("pytest" in c for c in configs)):
+            return ["pytest"]
+        if needs_pytest:
+            return None
         return [sys.executable, "-m", "unittest", "discover", "-s", "tests"] if (repo_path / "tests").is_dir() else [sys.executable, "-m", "unittest", "discover"]
     if (repo_path / "package.json").is_file() and shutil.which("npm"):
         return ["npm", "test"]
